@@ -277,42 +277,39 @@ public sealed class ProcessManagerService : IDisposable
 
             case ServiceKind.MariaDb:
             {
-                await _installer.EnsureMariaDbInitializedAsync(effectiveDir, settings);
+                var version = settings.GetActiveVersion(kind);
+                var dataDir = await _installer.EnsureMariaDbInitializedAsync(effectiveDir, settings, version);
                 var exe = InstallerService.FindServiceExecutable(kind, effectiveDir)!;
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
                 PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add($"--defaults-file={configPath}");
                 psi.ArgumentList.Add($"--port={port}");
                 if (PlatformHelper.IsWindows) psi.ArgumentList.Add("--console");
-                else psi.ArgumentList.Add($"--socket={settings.GetMariaDbSocketPath()}");
+                else psi.ArgumentList.Add($"--socket={settings.GetMariaDbSocketPath(version)}");
                 return psi;
             }
 
             case ServiceKind.MySql:
             {
-                await _installer.EnsureMySqlInitializedAsync(effectiveDir, settings);
+                var version = settings.GetActiveVersion(kind);
+                var dataDir = await _installer.EnsureMySqlInitializedAsync(effectiveDir, settings, version);
                 var exe = InstallerService.FindServiceExecutable(kind, effectiveDir)!;
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
                 PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add($"--defaults-file={configPath}");
                 psi.ArgumentList.Add($"--port={port}");
                 if (PlatformHelper.IsWindows) psi.ArgumentList.Add("--console");
-                else psi.ArgumentList.Add($"--socket={settings.GetMySqlSocketPath()}");
+                else psi.ArgumentList.Add($"--socket={settings.GetMySqlSocketPath(version)}");
                 return psi;
             }
 
             case ServiceKind.PostgreSql:
             {
-                await _installer.EnsurePostgreSqlInitializedAsync(effectiveDir, settings);
+                var version = settings.GetActiveVersion(kind);
+                var dataDir = await _installer.EnsurePostgreSqlInitializedAsync(effectiveDir, settings, version);
                 var exe = InstallerService.FindServiceExecutable(kind, effectiveDir)!;
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
                 PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.Environment["LC_MESSAGES"] = "C";
@@ -324,10 +321,9 @@ public sealed class ProcessManagerService : IDisposable
 
             case ServiceKind.MongoDb:
             {
-                InstallerService.EnsureMongoDbInitialized(settings);
+                var version = settings.GetActiveVersion(kind);
+                var dataDir = InstallerService.EnsureMongoDbInitialized(settings, version);
                 var exe = InstallerService.FindServiceExecutable(kind, effectiveDir)!;
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var cfg = Path.Combine(dataDir, "mongod.cfg");
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
                 PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
@@ -337,10 +333,9 @@ public sealed class ProcessManagerService : IDisposable
 
             case ServiceKind.Redis:
             {
-                InstallerService.EnsureRedisInitialized(settings);
+                var version = settings.GetActiveVersion(kind);
+                var dataDir = InstallerService.EnsureRedisInitialized(settings, version);
                 var exe = InstallerService.FindServiceExecutable(kind, effectiveDir)!;
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var conf = Path.Combine(dataDir, "redis.conf");
                 var psi = CreateBasePsi(exe, dataDir);
                 psi.ArgumentList.Add(conf);
@@ -349,14 +344,13 @@ public sealed class ProcessManagerService : IDisposable
 
             case ServiceKind.Cassandra:
             {
+                var version = settings.GetActiveVersion(kind);
                 var javaExe = PlatformHelper.EnsureWindowsSafePath(
                     await _installer.EnsurePortableJavaIfMissingAsync(settings, null, CancellationToken.None),
                     settings.BaseDirectory);
-                _installer.EnsureCassandraInitialized(effectiveDir, settings);
+                var dataDir = _installer.EnsureCassandraInitialized(effectiveDir, settings, version);
                 var confDir = Path.Combine(effectiveDir, "conf");
                 var libDir = Path.Combine(effectiveDir, "lib");
-                var dataDir = PlatformHelper.EnsureWindowsSafePath(
-                    settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var logDir = Path.Combine(dataDir, "logs");
                 Directory.CreateDirectory(logDir);
                 var cp = string.Join(Path.PathSeparator, new[] { confDir }.Concat(Directory.GetFiles(libDir, "*.jar")));
@@ -505,7 +499,7 @@ public sealed class ProcessManagerService : IDisposable
                 if (pgCtl is not null)
                 {
                     var safeDataDir = PlatformHelper.EnsureWindowsSafePath(
-                        settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
+                        settings.GetPostgreSqlDataDirectory(version), settings.BaseDirectory, isDirectory: true);
                     await RunSimpleProcessAsync(pgCtl, $"-D \"{safeDataDir}\" stop -m fast", libDir);
                 }
                 break;

@@ -73,7 +73,7 @@
                                   HorizontalAlignment="Stretch"
                                   ItemsSource="{Binding Versions}"
                                   SelectedItem="{Binding SelectedVersion}"
-                                  IsEnabled="{Binding !IsInstalling}"
+                                  IsEnabled="{Binding CanChangeVersion}"
                                   PlaceholderText="Carregando versões...">
                             <ComboBox.ItemTemplate>
                                 <DataTemplate x:DataType="models:PackageRelease">

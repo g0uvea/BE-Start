@@ -43,6 +43,8 @@ public partial class ServiceCardViewModel : ObservableObject
     public ObservableCollection<PackageRelease> Versions { get; } = [];
 
     public bool IsRunning => State == ServiceState.Running;
+    public bool IsDatabase => Category is ServiceCategory.SqlDatabase or ServiceCategory.NoSqlDatabase;
+    public bool CanChangeVersion => !IsInstalling && !(IsDatabase && IsRunning);
 
     public string EndpointDisplay => Kind == ServiceKind.Php
         ? $"http://{Host}:{Port}"
@@ -118,6 +120,7 @@ public partial class ServiceCardViewModel : ObservableObject
         OnPropertyChanged(nameof(IsPrimaryButtonDanger));
         OnPropertyChanged(nameof(IsPrimaryButtonPrimary));
         OnPropertyChanged(nameof(CanUninstallSelected));
+        OnPropertyChanged(nameof(CanChangeVersion));
         OnPropertyChanged(nameof(CanOpenCli));
         OnPropertyChanged(nameof(CanOpenConfig));
     }

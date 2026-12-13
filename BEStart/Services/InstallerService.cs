@@ -424,6 +424,7 @@ public sealed partial class InstallerService
     private async Task RunPostInstallSetupAsync(
         ServiceKind kind, string targetDir, AppSettings settings, IProgress<InstallProgress>? progress, CancellationToken ct)
     {
+        var installVersion = Path.GetFileName(targetDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         switch (kind)
         {
             case ServiceKind.Php:
@@ -433,33 +434,33 @@ public sealed partial class InstallerService
 
             case ServiceKind.MariaDb:
                 progress?.Report(new InstallProgress(90, "Inicializando MariaDB (modo baixo consumo)..."));
-                await EnsureMariaDbInitializedAsync(targetDir, settings, ct);
+                await EnsureMariaDbInitializedAsync(targetDir, settings, installVersion, ct);
                 break;
 
             case ServiceKind.MySql:
                 progress?.Report(new InstallProgress(90, "Inicializando MySQL (modo baixo consumo)..."));
-                await EnsureMySqlInitializedAsync(targetDir, settings, ct);
+                await EnsureMySqlInitializedAsync(targetDir, settings, installVersion, ct);
                 break;
 
             case ServiceKind.PostgreSql:
                 progress?.Report(new InstallProgress(90, "Inicializando PostgreSQL (initdb)..."));
-                await EnsurePostgreSqlInitializedAsync(targetDir, settings, ct);
+                await EnsurePostgreSqlInitializedAsync(targetDir, settings, installVersion, ct);
                 break;
 
             case ServiceKind.MongoDb:
                 progress?.Report(new InstallProgress(92, "Configurando MongoDB (cache 256MB)..."));
-                EnsureMongoDbInitialized(settings);
+                EnsureMongoDbInitialized(settings, installVersion);
                 break;
 
             case ServiceKind.Redis:
                 progress?.Report(new InstallProgress(92, "Configurando Redis (maxmemory 128MB)..."));
-                EnsureRedisInitialized(settings);
+                EnsureRedisInitialized(settings, installVersion);
                 break;
 
             case ServiceKind.Cassandra:
                 progress?.Report(new InstallProgress(88, "Verificando JRE e configurando Cassandra (JVM leve)..."));
                 await EnsurePortableJavaIfMissingAsync(settings, progress, ct);
-                EnsureCassandraInitialized(targetDir, settings);
+                EnsureCassandraInitialized(targetDir, settings, installVersion);
                 break;
         }
     }
@@ -539,12 +540,16 @@ date.timezone = America/Sao_Paulo
         File.WriteAllText(iniPath, content, PlatformHelper.Utf8NoBom);
     }
 
-    public async Task EnsureMariaDbInitializedAsync(string mariaDbDir, AppSettings settings, CancellationToken ct = default)
+    public async Task<string> EnsureMariaDbInitializedAsync(
+        string mariaDbDir, AppSettings settings, string? version = null, CancellationToken ct = default)
     {
         var effectiveDir = PlatformHelper.EnsureWindowsSafePath(
             ResolveEffectiveRuntimeDirectory(mariaDbDir), settings.BaseDirectory, isDirectory: true);
+        var resolvedVersion = !string.IsNullOrWhiteSpace(version)
+            ? version
+            : Path.GetFileName(mariaDbDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.MariaDb), settings.BaseDirectory, isDirectory: true);
+            settings.GetDataDirectory(ServiceKind.MariaDb, resolvedVersion), settings.BaseDirectory, isDirectory: true);
         var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
         var port = settings.GetPort(ServiceKind.MariaDb);
 
@@ -597,15 +602,20 @@ date.timezone = America/Sao_Paulo
             }
         }
 
-        SyncMySqlStyleConfig(configPath, effectiveDir, dataDir, port, settings.GetMariaDbSocketPath(), isMySql8: false);
+        SyncMySqlStyleConfig(configPath, effectiveDir, dataDir, port, settings.GetMariaDbSocketPath(resolvedVersion), isMySql8: false);
+        return dataDir;
     }
 
-    public async Task EnsureMySqlInitializedAsync(string mysqlDir, AppSettings settings, CancellationToken ct = default)
+    public async Task<string> EnsureMySqlInitializedAsync(
+        string mysqlDir, AppSettings settings, string? version = null, CancellationToken ct = default)
     {
         var effectiveDir = PlatformHelper.EnsureWindowsSafePath(
             ResolveEffectiveRuntimeDirectory(mysqlDir), settings.BaseDirectory, isDirectory: true);
+        var resolvedVersion = !string.IsNullOrWhiteSpace(version)
+            ? version
+            : Path.GetFileName(mysqlDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.MySql), settings.BaseDirectory, isDirectory: true);
+            settings.GetDataDirectory(ServiceKind.MySql, resolvedVersion), settings.BaseDirectory, isDirectory: true);
         var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
         var port = settings.GetPort(ServiceKind.MySql);
 
@@ -648,15 +658,20 @@ date.timezone = America/Sao_Paulo
             }
         }
 
-        SyncMySqlStyleConfig(configPath, effectiveDir, dataDir, port, settings.GetMySqlSocketPath(), isMySql8: true);
+        SyncMySqlStyleConfig(configPath, effectiveDir, dataDir, port, settings.GetMySqlSocketPath(resolvedVersion), isMySql8: true);
+        return dataDir;
     }
 
-    public async Task EnsurePostgreSqlInitializedAsync(string pgDir, AppSettings settings, CancellationToken ct = default)
+    public async Task<string> EnsurePostgreSqlInitializedAsync(
+        string pgDir, AppSettings settings, string? version = null, CancellationToken ct = default)
     {
         var effectiveDir = PlatformHelper.EnsureWindowsSafePath(
             ResolveEffectiveRuntimeDirectory(pgDir), settings.BaseDirectory, isDirectory: true);
+        var resolvedVersion = !string.IsNullOrWhiteSpace(version)
+            ? version
+            : Path.GetFileName(pgDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.PostgreSql), settings.BaseDirectory, isDirectory: true);
+            settings.GetPostgreSqlDataDirectory(resolvedVersion), settings.BaseDirectory, isDirectory: true);
         var port = settings.GetPort(ServiceKind.PostgreSql);
 
         if (!File.Exists(Path.Combine(dataDir, "PG_VERSION")))
@@ -712,12 +727,15 @@ date.timezone = America/Sao_Paulo
             text = UpsertConfLine(text, "max_connections", "20");
             File.WriteAllText(confPath, text, PlatformHelper.Utf8NoBom);
         }
+
+        return dataDir;
     }
 
-    public static void EnsureMongoDbInitialized(AppSettings settings)
+    public static string EnsureMongoDbInitialized(AppSettings settings, string? version = null)
     {
+        var resolvedVersion = version ?? settings.GetActiveVersion(ServiceKind.MongoDb);
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.MongoDb), settings.BaseDirectory, isDirectory: true);
+            settings.GetDataDirectory(ServiceKind.MongoDb, resolvedVersion), settings.BaseDirectory, isDirectory: true);
         Directory.CreateDirectory(dataDir);
         var cfgPath = Path.Combine(dataDir, "mongod.cfg");
         var port = settings.GetPort(ServiceKind.MongoDb);
@@ -732,12 +750,14 @@ net:
   port: {port}
 """;
         File.WriteAllText(cfgPath, yaml + Environment.NewLine, PlatformHelper.Utf8NoBom);
+        return dataDir;
     }
 
-    public static void EnsureRedisInitialized(AppSettings settings)
+    public static string EnsureRedisInitialized(AppSettings settings, string? version = null)
     {
+        var resolvedVersion = version ?? settings.GetActiveVersion(ServiceKind.Redis);
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.Redis), settings.BaseDirectory, isDirectory: true);
+            settings.GetDataDirectory(ServiceKind.Redis, resolvedVersion), settings.BaseDirectory, isDirectory: true);
         Directory.CreateDirectory(dataDir);
         var confPath = Path.Combine(dataDir, "redis.conf");
         var port = settings.GetPort(ServiceKind.Redis);
@@ -751,14 +771,18 @@ maxmemory-policy allkeys-lru
 save ""
 """;
         File.WriteAllText(confPath, conf + Environment.NewLine, PlatformHelper.Utf8NoBom);
+        return dataDir;
     }
 
-    public void EnsureCassandraInitialized(string cassandraDir, AppSettings settings)
+    public string EnsureCassandraInitialized(string cassandraDir, AppSettings settings, string? version = null)
     {
         var effectiveDir = PlatformHelper.EnsureWindowsSafePath(
             ResolveEffectiveRuntimeDirectory(cassandraDir), settings.BaseDirectory, isDirectory: true);
+        var resolvedVersion = !string.IsNullOrWhiteSpace(version)
+            ? version
+            : Path.GetFileName(cassandraDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
         var dataDir = PlatformHelper.EnsureWindowsSafePath(
-            settings.GetDataDirectory(ServiceKind.Cassandra), settings.BaseDirectory, isDirectory: true);
+            settings.GetDataDirectory(ServiceKind.Cassandra, resolvedVersion), settings.BaseDirectory, isDirectory: true);
         Directory.CreateDirectory(dataDir);
         Directory.CreateDirectory(Path.Combine(dataDir, "data"));
         Directory.CreateDirectory(Path.Combine(dataDir, "commitlog"));
@@ -798,6 +822,8 @@ save ""
                 text += "\n-Xms256M\n-Xmx512M\n";
             File.WriteAllText(optPath, text, PlatformHelper.Utf8NoBom);
         }
+
+        return dataDir;
     }
 
     private static void PrepareEmptyDataDirectory(string dataDir)

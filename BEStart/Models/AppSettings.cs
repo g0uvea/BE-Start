@@ -68,11 +68,53 @@ public sealed class AppSettings
         return string.IsNullOrEmpty(folder) ? BaseDirectory : Path.Combine(DataRootDirectory, folder);
     }
 
-    public string GetMariaDbSocketPath() =>
-        Path.Combine(GetDataDirectory(ServiceKind.MariaDb), "mariadb.sock");
+    public string GetDataDirectory(ServiceKind kind, string? version)
+    {
+        var baseDir = GetDataDirectory(kind);
+        var descriptor = ServiceDescriptor.Get(kind);
+        if (string.IsNullOrEmpty(descriptor.DataFolder) || string.IsNullOrWhiteSpace(version))
+            return baseDir;
 
-    public string GetMySqlSocketPath() =>
-        Path.Combine(GetDataDirectory(ServiceKind.MySql), "mysql.sock");
+        var versionKey = SanitizeFolderName(version.Trim());
+        var versionedDir = Path.Combine(DataRootDirectory, $"{descriptor.DataFolder}-{versionKey}");
+        if (Directory.Exists(versionedDir))
+            return versionedDir;
+
+        // Preserve backward compatibility with an existing unversioned PostgreSQL cluster
+        // only when its PG_VERSION matches the requested major version.
+        if (kind == ServiceKind.PostgreSql)
+        {
+            var major = ExtractMajorVersion(version);
+            var pgVersionFile = Path.Combine(baseDir, "PG_VERSION");
+            if (!string.IsNullOrEmpty(major) && File.Exists(pgVersionFile))
+            {
+                var existingMajor = File.ReadAllText(pgVersionFile).Trim();
+                if (string.Equals(existingMajor, major, StringComparison.OrdinalIgnoreCase))
+                    return baseDir;
+            }
+        }
+
+        return versionedDir;
+    }
+
+    public string GetPostgreSqlDataDirectory(string? version) =>
+        GetDataDirectory(ServiceKind.PostgreSql, version);
+
+    public static string? ExtractMajorVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version)) return null;
+        var trimmed = version.Trim();
+        var end = 0;
+        while (end < trimmed.Length && char.IsDigit(trimmed[end]))
+            end++;
+        return end > 0 ? trimmed[..end] : null;
+    }
+
+    public string GetMariaDbSocketPath(string? version = null) =>
+        Path.Combine(GetDataDirectory(ServiceKind.MariaDb, version ?? GetActiveVersion(ServiceKind.MariaDb)), "mariadb.sock");
+
+    public string GetMySqlSocketPath(string? version = null) =>
+        Path.Combine(GetDataDirectory(ServiceKind.MySql, version ?? GetActiveVersion(ServiceKind.MySql)), "mysql.sock");
 
     public static string GetDefaultBaseDirectory() =>
         PlatformHelper.GetDefaultBaseDirectory();

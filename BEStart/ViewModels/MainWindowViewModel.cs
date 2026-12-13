@@ -360,6 +360,17 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
         if (!release.IsInstalled)
             return;
 
+        if (card.IsDatabase && card.IsRunning)
+        {
+            var active = _settings.GetActiveVersion(card.Kind);
+            var activeRelease = card.Versions.FirstOrDefault(v =>
+                string.Equals(v.Version, active, StringComparison.OrdinalIgnoreCase));
+            card.SetSelectedVersionSilently(activeRelease);
+            StatusMessage = $"Pare {card.ShortName} antes de alterar a versão.";
+            _logService.Warn(card.Descriptor.LogSource, $"Pare {card.ShortName} antes de alterar a versão.");
+            return;
+        }
+
         if (string.Equals(_settings.GetActiveVersion(card.Kind), release.Version, StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -398,6 +409,13 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
 
     private async Task InstallServiceReleaseAsync(ServiceCardViewModel card, PackageRelease release)
     {
+        if (card.IsDatabase && card.IsRunning)
+        {
+            StatusMessage = $"Pare {card.ShortName} antes de instalar outra versão.";
+            _logService.Warn(card.Descriptor.LogSource, $"Pare {card.ShortName} antes de instalar outra versão.");
+            return;
+        }
+
         if (card.IsRunning)
             await _processManager.StopServiceAsync(card.Kind, _settings);
 
@@ -582,7 +600,7 @@ public partial class MainWindowViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        var dataDir = _settings.GetDataDirectory(card.Kind);
+        var dataDir = _settings.GetDataDirectory(card.Kind, ver);
         if (card.Kind is ServiceKind.MariaDb or ServiceKind.MySql)
         {
             var ini = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
