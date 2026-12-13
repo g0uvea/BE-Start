@@ -20,6 +20,7 @@ public sealed class CatalogCacheEntry
 
 public sealed class CatalogCacheData
 {
+    public int SchemaVersion { get; set; }
     public DateTimeOffset UpdatedAtUtc { get; set; }
     public string PlatformKey { get; set; } = string.Empty;
     public Dictionary<string, List<CatalogCacheEntry>> Services { get; set; } = new();

@@ -283,6 +283,7 @@ public sealed class ProcessManagerService : IDisposable
                     settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
+                PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add($"--defaults-file={configPath}");
                 psi.ArgumentList.Add($"--port={port}");
                 if (PlatformHelper.IsWindows) psi.ArgumentList.Add("--console");
@@ -298,6 +299,7 @@ public sealed class ProcessManagerService : IDisposable
                     settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
+                PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add($"--defaults-file={configPath}");
                 psi.ArgumentList.Add($"--port={port}");
                 if (PlatformHelper.IsWindows) psi.ArgumentList.Add("--console");
@@ -312,6 +314,7 @@ public sealed class ProcessManagerService : IDisposable
                 var dataDir = PlatformHelper.EnsureWindowsSafePath(
                     settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
+                PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.Environment["LC_MESSAGES"] = "C";
                 psi.ArgumentList.Add("-D"); psi.ArgumentList.Add(dataDir);
                 psi.ArgumentList.Add("-h"); psi.ArgumentList.Add("127.0.0.1");
@@ -327,6 +330,7 @@ public sealed class ProcessManagerService : IDisposable
                     settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
                 var cfg = Path.Combine(dataDir, "mongod.cfg");
                 var psi = CreateBasePsi(exe, Path.GetDirectoryName(exe)!);
+                PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add("--config"); psi.ArgumentList.Add(cfg);
                 return psi;
             }
@@ -474,6 +478,9 @@ public sealed class ProcessManagerService : IDisposable
         if (string.IsNullOrWhiteSpace(version)) return;
         var dir = PlatformHelper.EnsureWindowsSafePath(
             settings.GetInstallDirectory(kind, version), settings.BaseDirectory, isDirectory: true);
+        var libDir = PlatformHelper.IsUnix
+            ? Path.Combine(InstallerService.ResolveEffectiveRuntimeDirectory(dir), "lib")
+            : null;
         var port = settings.GetPort(kind);
 
         switch (kind)
@@ -482,14 +489,14 @@ public sealed class ProcessManagerService : IDisposable
             {
                 var admin = InstallerService.FindServiceTool(kind, dir, "mariadb-admin", "mysqladmin");
                 if (admin is not null)
-                    await RunSimpleProcessAsync(admin, $"--host=127.0.0.1 --port={port} --protocol=TCP -u root shutdown");
+                    await RunSimpleProcessAsync(admin, $"--host=127.0.0.1 --port={port} --protocol=TCP -u root shutdown", libDir);
                 break;
             }
             case ServiceKind.MySql:
             {
                 var admin = InstallerService.FindServiceTool(kind, dir, "mysqladmin");
                 if (admin is not null)
-                    await RunSimpleProcessAsync(admin, $"--host=127.0.0.1 --port={port} --protocol=TCP -u root shutdown");
+                    await RunSimpleProcessAsync(admin, $"--host=127.0.0.1 --port={port} --protocol=TCP -u root shutdown", libDir);
                 break;
             }
             case ServiceKind.PostgreSql:
@@ -499,7 +506,7 @@ public sealed class ProcessManagerService : IDisposable
                 {
                     var safeDataDir = PlatformHelper.EnsureWindowsSafePath(
                         settings.GetDataDirectory(kind), settings.BaseDirectory, isDirectory: true);
-                    await RunSimpleProcessAsync(pgCtl, $"-D \"{safeDataDir}\" stop -m fast");
+                    await RunSimpleProcessAsync(pgCtl, $"-D \"{safeDataDir}\" stop -m fast", libDir);
                 }
                 break;
             }
@@ -525,17 +532,17 @@ public sealed class ProcessManagerService : IDisposable
         CreateNoWindow = true
     };
 
-    private static async Task<int> RunSimpleProcessAsync(string exe, string args)
+    private static async Task<int> RunSimpleProcessAsync(string exe, string args, string? libDir = null)
     {
-        var (exitCode, _) = await RunSimpleProcessWithOutputAsync(exe, args);
+        var (exitCode, _) = await RunSimpleProcessWithOutputAsync(exe, args, libDir);
         return exitCode;
     }
 
-    private static async Task<(int ExitCode, string Output)> RunSimpleProcessWithOutputAsync(string exe, string args)
+    private static async Task<(int ExitCode, string Output)> RunSimpleProcessWithOutputAsync(string exe, string args, string? libDir = null)
     {
         try
         {
-            using var proc = Process.Start(new ProcessStartInfo
+            var psi = new ProcessStartInfo
             {
                 FileName = exe,
                 Arguments = args,
@@ -543,7 +550,11 @@ public sealed class ProcessManagerService : IDisposable
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
-            });
+            };
+            if (!string.IsNullOrWhiteSpace(libDir))
+                PlatformHelper.PrependLibraryPath(psi, libDir);
+
+            using var proc = Process.Start(psi);
             if (proc is null) return (-1, "");
             var stdoutTask = proc.StandardOutput.ReadToEndAsync();
             var stderrTask = proc.StandardError.ReadToEndAsync();

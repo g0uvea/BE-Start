@@ -8,7 +8,8 @@ public enum PackageInstallMethod
     HomebrewFormula,
     MsiInstaller,
     ExeInstaller,
-    PharDownload
+    PharDownload,
+    SourceBuild
 }
 
 public partial class PackageRelease : ObservableObject

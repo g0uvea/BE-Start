@@ -56,6 +56,9 @@ public sealed partial class InstallerService
         if (release.InstallMethod == PackageInstallMethod.HomebrewFormula)
             return await InstallViaHomebrewAsync(release, settings, progress, ct);
 
+        if (release.InstallMethod == PackageInstallMethod.SourceBuild)
+            return await InstallRedisFromSourceAsync(release, settings, progress, ct);
+
         if (release.InstallMethod == PackageInstallMethod.PharDownload)
             return await InstallComposerPharAsync(release, settings, progress, ct);
 
@@ -131,6 +134,125 @@ public sealed partial class InstallerService
                 if (PlatformHelper.IsMacOS)
                     await RemoveMacOsQuarantineAsync(targetDir, ct);
             }
+        }
+        finally
+        {
+            if (Directory.Exists(tempExtract))
+            {
+                try { Directory.Delete(tempExtract, recursive: true); } catch { }
+            }
+        }
+
+        await RunPostInstallSetupAsync(release.Kind, targetDir, settings, progress, ct);
+        progress?.Report(new InstallProgress(100, $"{release.DisplayName} pronto!"));
+        return targetDir;
+    }
+
+    private async Task<string> InstallRedisFromSourceAsync(
+        PackageRelease release, AppSettings settings, IProgress<InstallProgress>? progress, CancellationToken ct)
+    {
+        var makeExe = PlatformHelper.FindInPath("make");
+        var ccExe = PlatformHelper.FindCCompiler();
+
+        if (makeExe is null || ccExe is null)
+        {
+            if (PlatformHelper.FindHomebrewExecutable() is not null && !string.IsNullOrWhiteSpace(release.FormulaName))
+            {
+                _log.Warn("Redis", "Compilador C/make não encontrado. Tentando instalar via Homebrew...");
+                return await InstallViaHomebrewAsync(release, settings, progress, ct);
+            }
+
+            var hint = PlatformHelper.IsMacOS
+                ? "Execute 'xcode-select --install' no Terminal e tente novamente."
+                : "Instale 'gcc' e 'make' (ex: sudo dnf install gcc make / sudo apt install build-essential / sudo pacman -S base-devel) e tente novamente.";
+            throw new InvalidOperationException($"Compilador C (gcc/clang) ou 'make' não encontrado para compilar {release.DisplayName}. {hint}");
+        }
+
+        Directory.CreateDirectory(settings.DownloadsDirectory);
+        var archivePath = Path.Combine(settings.DownloadsDirectory, release.FileName);
+        var targetDir = settings.GetInstallDirectory(release.Kind, release.Version);
+        var sourceName = ServiceDescriptor.Get(release.Kind).LogSource;
+
+        _log.Info(sourceName, $"Iniciando download de {release.DisplayName}...");
+        progress?.Report(new InstallProgress(2, $"Conectando para baixar {release.DisplayName}..."));
+
+        if (File.Exists(archivePath) && new FileInfo(archivePath).Length > 1024 * 100)
+        {
+            _log.Info(sourceName, $"Usando pacote em cache ({release.FileName}).");
+        }
+        else
+        {
+            await DownloadFileAsync(release.DownloadUrl, archivePath, release.DisplayName, progress, ct);
+        }
+
+        progress?.Report(new InstallProgress(72, $"Extraindo código-fonte de {release.DisplayName}..."));
+        var tempExtract = Path.Combine(settings.DownloadsDirectory, $"build_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempExtract);
+
+        try
+        {
+            await ExtractArchiveAsync(archivePath, tempExtract, ct);
+
+            var topDirs = Directory.GetDirectories(tempExtract);
+            var topFiles = Directory.GetFiles(tempExtract);
+            var buildRoot = (topDirs.Length == 1 && topFiles.Length == 0) ? topDirs[0] : tempExtract;
+
+            var jobs = Math.Max(1, Environment.ProcessorCount);
+            progress?.Report(new InstallProgress(78, $"Compilando {release.DisplayName} ({jobs} threads)..."));
+            _log.Info(sourceName, $"Compilando {release.DisplayName} em {buildRoot} (make -j{jobs})...");
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = makeExe,
+                WorkingDirectory = buildRoot,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add("-C");
+            psi.ArgumentList.Add("src");
+            psi.ArgumentList.Add($"-j{jobs}");
+            psi.ArgumentList.Add("BUILD_TLS=no");
+            psi.ArgumentList.Add("MALLOC=libc");
+            psi.ArgumentList.Add("redis-server");
+            psi.ArgumentList.Add("redis-cli");
+
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Falha ao iniciar make para Redis.");
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+
+            if (proc.ExitCode != 0)
+            {
+                var detail = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : stdout.Trim();
+                if (detail.Length > 600)
+                    detail = detail[^600..];
+                throw new InvalidOperationException($"Falha ao compilar Redis ({proc.ExitCode}): {detail}");
+            }
+
+            var srcDir = Path.Combine(buildRoot, "src");
+            var builtServer = Path.Combine(srcDir, "redis-server");
+            var builtCli = Path.Combine(srcDir, "redis-cli");
+            if (!File.Exists(builtServer))
+                throw new FileNotFoundException("Binário redis-server não foi gerado após compilação.");
+
+            if (Directory.Exists(targetDir))
+                Directory.Delete(targetDir, recursive: true);
+
+            var binDir = Path.Combine(targetDir, "bin");
+            Directory.CreateDirectory(binDir);
+            File.Copy(builtServer, Path.Combine(binDir, "redis-server"), overwrite: true);
+            if (File.Exists(builtCli))
+                File.Copy(builtCli, Path.Combine(binDir, "redis-cli"), overwrite: true);
+
+            EnsureRuntimePermissions(targetDir, ServiceKind.Redis);
+            if (PlatformHelper.IsMacOS)
+                await RemoveMacOsQuarantineAsync(targetDir, ct);
         }
         finally
         {
@@ -426,6 +548,9 @@ date.timezone = America/Sao_Paulo
         var configPath = PlatformHelper.ResolveMySqlStyleConfigPath(dataDir);
         var port = settings.GetPort(ServiceKind.MariaDb);
 
+        if (PlatformHelper.IsLinux)
+            PlatformHelper.EnsureLinuxLibCryptCompat(Path.Combine(effectiveDir, "lib"));
+
         if (!Directory.Exists(Path.Combine(dataDir, "mysql")))
         {
             Directory.CreateDirectory(dataDir);
@@ -451,6 +576,8 @@ date.timezone = America/Sao_Paulo
             }
             else
             {
+                PlatformHelper.PrependPath(psi, Path.Combine(effectiveDir, "bin"));
+                PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
                 psi.ArgumentList.Add($"--basedir={effectiveDir}");
                 psi.ArgumentList.Add($"--datadir={dataDir}");
                 psi.ArgumentList.Add("--auth-root-authentication-method=normal");
@@ -458,11 +585,16 @@ date.timezone = America/Sao_Paulo
             }
 
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Falha ao executar mariadb-install-db.");
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
             var stderrTask = proc.StandardError.ReadToEndAsync(ct);
             await proc.WaitForExitAsync(ct);
+            var stdout = await stdoutTask;
             var stderr = await stderrTask;
             if (proc.ExitCode != 0)
-                throw new InvalidOperationException($"mariadb-install-db falhou ({proc.ExitCode}): {stderr.Trim()}");
+            {
+                var detail = !string.IsNullOrWhiteSpace(stderr) ? stderr.Trim() : stdout.Trim();
+                throw new InvalidOperationException($"mariadb-install-db falhou ({proc.ExitCode}): {detail}");
+            }
         }
 
         SyncMySqlStyleConfig(configPath, effectiveDir, dataDir, port, settings.GetMariaDbSocketPath(), isMySql8: false);
@@ -501,6 +633,7 @@ date.timezone = America/Sao_Paulo
             psi.ArgumentList.Add("--initialize-insecure");
             psi.ArgumentList.Add($"--basedir={effectiveDir.Replace('\\', '/')}");
             psi.ArgumentList.Add($"--datadir={dataDir.Replace('\\', '/')}");
+            PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
 
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Falha ao inicializar MySQL.");
             var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
@@ -547,6 +680,7 @@ date.timezone = America/Sao_Paulo
                 CreateNoWindow = true
             };
             psi.Environment["LC_MESSAGES"] = "C";
+            PlatformHelper.PrependLibraryPath(psi, Path.Combine(effectiveDir, "lib"));
             psi.ArgumentList.Add("-D"); psi.ArgumentList.Add(dataDir);
             psi.ArgumentList.Add("-U"); psi.ArgumentList.Add("postgres");
             psi.ArgumentList.Add("-A"); psi.ArgumentList.Add("trust");
@@ -938,7 +1072,10 @@ save ""
 
             using var proc = Process.Start(psi);
             if (proc is null) return false;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
             await proc.WaitForExitAsync(ct);
+            await Task.WhenAll(stdoutTask, stderrTask);
             return proc.ExitCode == 0;
         }
         catch

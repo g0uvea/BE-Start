@@ -17,11 +17,13 @@ public sealed partial class PackageCatalogService
     private const string MariaDbApiBase = "https://downloads.mariadb.org/rest-api/mariadb/";
     private const string PostgreSqlEolUrl = "https://endoflife.date/api/postgresql.json";
     private const string MySqlEolUrl = "https://endoflife.date/api/mysql.json";
+    private const string RedisEolUrl = "https://endoflife.date/api/redis.json";
     private const string MongoDbCurrentUrl = "https://downloads.mongodb.org/current.json";
-    private const string RedisWindowsApiUrl = "https://api.github.com/repos/redis-windows/redis-windows/releases?per_page=8";
+    private const string RedisWindowsApiUrl = "https://api.github.com/repos/redis-windows/redis-windows/releases?per_page=20";
     private const string CassandraDownloadsUrl = "https://downloads.apache.org/cassandra/";
     private const string HomebrewFormulaApiBase = "https://formulae.brew.sh/api/formula/";
 
+    private const int CurrentCacheSchemaVersion = 2;
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(6);
 
     private readonly HttpClient _http;
@@ -92,8 +94,7 @@ public sealed partial class PackageCatalogService
             var entries = new List<(Version ParsedSeries, string Series, JsonElement Element)>();
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
-                if (prop.Name.StartsWith("8.", StringComparison.Ordinal) &&
-                    Version.TryParse(prop.Name, out var parsed))
+                if (Version.TryParse(prop.Name, out var parsed) && parsed.Major >= 8)
                 {
                     entries.Add((parsed, prop.Name, prop.Value));
                 }
@@ -134,7 +135,7 @@ public sealed partial class PackageCatalogService
                 });
             }
 
-            _log.Info("PHP", $"Catálogo PHP 8.x atualizado: {results.Count} versões.");
+            _log.Info("PHP", $"Catálogo PHP atualizado: {results.Count} versões.");
         }
         catch (Exception ex)
         {
@@ -165,7 +166,7 @@ public sealed partial class PackageCatalogService
         {
             var osToken = PlatformHelper.IsMacOS ? "macos" : "linux";
             var archToken = PlatformHelper.IsArm64 ? "aarch64" : "x86_64";
-            var regex = new Regex($@"^php-(8\.\d+\.\d+)-cli-{osToken}-{archToken}\.tar\.gz$", RegexOptions.IgnoreCase);
+            var regex = new Regex($@"^php-(\d+\.\d+\.\d+)-cli-{osToken}-{archToken}\.tar\.gz$", RegexOptions.IgnoreCase);
 
             using var response = await _http.GetAsync(StaticPhpBulkApiUrl, ct);
             response.EnsureSuccessStatusCode();
@@ -187,7 +188,7 @@ public sealed partial class PackageCatalogService
                     continue;
 
                 var match = regex.Match(name);
-                if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var parsed) || parsed.Major != 8)
+                if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var parsed) || parsed.Major < 8)
                     continue;
 
                 var series = $"{parsed.Major}.{parsed.Minor}";
@@ -220,7 +221,7 @@ public sealed partial class PackageCatalogService
                 });
             }
 
-            _log.Info("PHP", $"Catálogo PHP 8.x ({platformLabel}) atualizado: {results.Count} versões.");
+            _log.Info("PHP", $"Catálogo PHP ({platformLabel}) atualizado: {results.Count} versões.");
         }
         catch (Exception ex)
         {
@@ -229,7 +230,7 @@ public sealed partial class PackageCatalogService
         return results;
     }
 
-    // ==================== PHP COMPOSER 2.11.x ====================
+    // ==================== PHP COMPOSER ====================
 
     public async Task<IReadOnlyList<PackageRelease>> FetchComposerReleasesAsync(CancellationToken ct = default)
     {
@@ -244,7 +245,7 @@ public sealed partial class PackageCatalogService
             if (!doc.RootElement.TryGetProperty("stable", out var stableArr))
                 return results;
 
-            var candidates = new List<(string Version, string Path, bool Is211)>();
+            var candidates = new List<(Version Parsed, string Version, string Path, string Series)>();
             foreach (var item in stableArr.EnumerateArray())
             {
                 var ver = item.TryGetProperty("version", out var vProp) ? vProp.GetString() : null;
@@ -252,23 +253,21 @@ public sealed partial class PackageCatalogService
                 if (string.IsNullOrWhiteSpace(ver) || string.IsNullOrWhiteSpace(path))
                     continue;
 
-                if (ver.StartsWith("2.", StringComparison.Ordinal))
-                    candidates.Add((ver, path, ver.StartsWith("2.11.", StringComparison.Ordinal)));
+                if (Version.TryParse(ver, out var parsed))
+                    candidates.Add((parsed, ver, path, $"{parsed.Major}.{parsed.Minor}"));
             }
 
-            var filtered = candidates.Where(c => c.Is211).ToList();
-            if (filtered.Count == 0)
-                filtered = candidates;
+            candidates.Sort((a, b) => b.Parsed.CompareTo(a.Parsed));
 
-            for (var i = 0; i < filtered.Count; i++)
+            for (var i = 0; i < candidates.Count; i++)
             {
-                var c = filtered[i];
+                var c = candidates[i];
                 results.Add(new PackageRelease
                 {
                     Kind = ServiceKind.Composer,
                     InstallMethod = PackageInstallMethod.PharDownload,
                     Version = c.Version,
-                    Series = "2.11",
+                    Series = c.Series,
                     DisplayName = $"Composer {c.Version}",
                     Subtitle = "Oficial getcomposer.org (composer.phar)",
                     DownloadUrl = ComposerBaseUrl + c.Path,
@@ -291,10 +290,6 @@ public sealed partial class PackageCatalogService
 
     public async Task<IReadOnlyList<PackageRelease>> FetchPostgreSqlReleasesAsync(CancellationToken ct = default)
     {
-        if (!PlatformHelper.IsWindows)
-            return await FetchHomebrewSeriesAsync(ServiceKind.PostgreSql, "PostgreSQL",
-                [("postgresql@17", "17", true), ("postgresql@16", "16", false), ("postgresql@15", "15", false)], ct);
-
         var results = new List<PackageRelease>();
         try
         {
@@ -308,51 +303,91 @@ public sealed partial class PackageCatalogService
             {
                 var cycle = item.TryGetProperty("cycle", out var cProp) ? cProp.GetString() : null;
                 var latest = item.TryGetProperty("latest", out var lProp) ? lProp.GetString() : null;
-                if (int.TryParse(cycle, out var major) && major is >= 14 and <= 18 && !string.IsNullOrWhiteSpace(latest))
+                if (int.TryParse(cycle, out var major) && major >= 14 && !string.IsNullOrWhiteSpace(latest))
                     cycles.Add((major, cycle!, latest!));
             }
 
             cycles.Sort((a, b) => b.Major.CompareTo(a.Major));
-            var selected = cycles.Take(4).ToList();
+            var selected = cycles.Take(6).ToList();
 
-            var checks = selected.Select(async c =>
-            {
-                var fileName = $"postgresql-{c.Latest}-1-windows-x64-binaries.zip";
-                var url = $"https://get.enterprisedb.com/postgresql/{fileName}";
-                var size = await ProbeContentLengthLabelAsync(url, ct);
-                return (c, fileName, url, size);
-            });
-
+            var checks = selected.Select(c => ResolvePostgreSqlReleaseAsync(c.Major, c.Cycle, c.Latest, ct));
             var probed = await Task.WhenAll(checks);
-            var recAssigned = false;
-            foreach (var (c, fileName, url, size) in probed)
-            {
-                if (size is null)
-                    continue;
 
-                results.Add(new PackageRelease
-                {
-                    Kind = ServiceKind.PostgreSql,
-                    InstallMethod = PackageInstallMethod.ArchiveDownload,
-                    Version = c.Latest,
-                    Series = c.Cycle,
-                    DisplayName = $"PostgreSQL {c.Latest}",
-                    Subtitle = "Windows x64 Portátil (EDB Binaries) • get.enterprisedb.com",
-                    DownloadUrl = url,
-                    FileName = fileName,
-                    SizeLabel = size,
-                    IsRecommended = !recAssigned
-                });
-                recAssigned = true;
+            var ordered = probed
+                .Where(r => r.HasValue)
+                .Select(r => r!.Value)
+                .OrderByDescending(r => r.Major)
+                .ToList();
+
+            for (var i = 0; i < ordered.Count; i++)
+            {
+                var rel = ordered[i].Release;
+                results.Add(i == 0 ? CloneWithRecommended(rel, true) : rel);
             }
 
-            _log.Info("PostgreSQL", $"Catálogo PostgreSQL atualizado: {results.Count} versões.");
+            _log.Info("PostgreSQL", $"Catálogo PostgreSQL ({PlatformHelper.PlatformDisplayName}) atualizado: {results.Count} versões.");
         }
         catch (Exception ex)
         {
             _log.Error("PostgreSQL", $"Falha ao consultar versões PostgreSQL: {ex.Message}");
         }
         return results;
+    }
+
+    private async Task<(int Major, PackageRelease Release)?> ResolvePostgreSqlReleaseAsync(
+        int major, string cycle, string latest, CancellationToken ct)
+    {
+        var semver = latest.Count(ch => ch == '.') == 1 ? $"{latest}.0" : latest;
+        var platformLabel = $"{PlatformHelper.PlatformDisplayName} {PlatformHelper.ArchitectureDisplayName}";
+
+        if (PlatformHelper.IsWindows && !PlatformHelper.IsArm64)
+        {
+            var edbFile = $"postgresql-{latest}-1-windows-x64-binaries.zip";
+            var edbUrl = $"https://get.enterprisedb.com/postgresql/{edbFile}";
+            var edbSize = await ProbeContentLengthLabelAsync(edbUrl, "ZIP x64", ct);
+            if (edbSize is not null)
+            {
+                return (major, new PackageRelease
+                {
+                    Kind = ServiceKind.PostgreSql,
+                    InstallMethod = PackageInstallMethod.ArchiveDownload,
+                    Version = latest,
+                    Series = cycle,
+                    DisplayName = $"PostgreSQL {latest}",
+                    Subtitle = "Windows x64 Portátil (EDB Binaries) • get.enterprisedb.com",
+                    DownloadUrl = edbUrl,
+                    FileName = edbFile,
+                    SizeLabel = edbSize
+                });
+            }
+        }
+
+        var targetTriple = PlatformHelper.IsWindows
+            ? (PlatformHelper.IsArm64 ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc")
+            : PlatformHelper.IsMacOS
+                ? (PlatformHelper.IsArm64 ? "aarch64-apple-darwin" : "x86_64-apple-darwin")
+                : (PlatformHelper.IsArm64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu");
+
+        var ext = PlatformHelper.IsWindows ? "zip" : "tar.gz";
+        var fileName = $"postgresql-{semver}-{targetTriple}.{ext}";
+        var url = $"https://github.com/theseus-rs/postgresql-binaries/releases/download/{semver}/{fileName}";
+        var fallbackLabel = PlatformHelper.IsWindows ? "ZIP" : "TAR.GZ";
+        var size = await ProbeContentLengthLabelAsync(url, fallbackLabel, ct);
+        if (size is null)
+            return null;
+
+        return (major, new PackageRelease
+        {
+            Kind = ServiceKind.PostgreSql,
+            InstallMethod = PackageInstallMethod.ArchiveDownload,
+            Version = latest,
+            Series = cycle,
+            DisplayName = $"PostgreSQL {latest}",
+            Subtitle = $"{platformLabel} Portátil • github.com/theseus-rs/postgresql-binaries",
+            DownloadUrl = url,
+            FileName = fileName,
+            SizeLabel = size
+        });
     }
 
     // ==================== MARIADB ====================
@@ -365,8 +400,55 @@ public sealed partial class PackageCatalogService
         if (PlatformHelper.IsLinux && !PlatformHelper.IsArm64)
             return FetchOfficialMariaDbArchiveReleasesAsync("Linux", "x86_64", "gzipped tar file", "TAR.GZ x64", "Portátil TAR.GZ", ct);
 
-        return FetchHomebrewSeriesAsync(ServiceKind.MariaDb, "MariaDB",
-            [("mariadb@11.8", "11.8", true), ("mariadb@11.4", "11.4", false), ("mariadb", "latest", false), ("mariadb@10.11", "10.11", false)], ct);
+        return FetchMariaDbHomebrewDynamicAsync(ct);
+    }
+
+    private async Task<IReadOnlyList<PackageRelease>> FetchMariaDbHomebrewDynamicAsync(CancellationToken ct)
+    {
+        var candidates = new List<(string Formula, string Series, bool IsRecommended)>();
+        try
+        {
+            using var response = await _http.GetAsync(MariaDbApiBase, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+
+            if (doc.RootElement.TryGetProperty("major_releases", out var majors))
+            {
+                var stable = new List<(string Id, Version Parsed, bool IsLts)>();
+                foreach (var item in majors.EnumerateArray())
+                {
+                    var status = item.TryGetProperty("release_status", out var st) ? st.GetString() : null;
+                    if (!string.Equals(status, "Stable", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var id = item.TryGetProperty("release_id", out var idProp) ? idProp.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(id) || !Version.TryParse(id, out var parsed))
+                        continue;
+
+                    var support = item.TryGetProperty("release_support_type", out var supProp) && supProp.ValueKind == JsonValueKind.String
+                        ? supProp.GetString() ?? ""
+                        : "";
+                    stable.Add((id, parsed, support.Contains("Long Term", StringComparison.OrdinalIgnoreCase)));
+                }
+
+                var ordered = stable.OrderByDescending(x => x.Parsed).Take(5).ToList();
+                var latestId = ordered.FirstOrDefault().Id;
+                var recId = ordered.FirstOrDefault(x => x.IsLts).Id ?? latestId;
+
+                foreach (var item in ordered)
+                {
+                    var formula = item.Id == latestId ? "mariadb" : $"mariadb@{item.Id}";
+                    candidates.Add((formula, item.Id, item.Id == recId));
+                }
+            }
+        }
+        catch { }
+
+        if (candidates.Count == 0)
+            candidates.AddRange([("mariadb", "latest", true), ("mariadb@11.8", "11.8", false), ("mariadb@11.4", "11.4", false), ("mariadb@10.11", "10.11", false)]);
+
+        return await FetchHomebrewSeriesAsync(ServiceKind.MariaDb, "MariaDB", candidates.ToArray(), ct);
     }
 
     private async Task<IReadOnlyList<PackageRelease>> FetchOfficialMariaDbArchiveReleasesAsync(
@@ -383,7 +465,7 @@ public sealed partial class PackageCatalogService
             if (!doc.RootElement.TryGetProperty("major_releases", out var majors))
                 return results;
 
-            var stableSeries = new List<(string Id, bool IsLts, string SupportType)>();
+            var stableSeries = new List<(string Id, Version Parsed, bool IsLts, string SupportType)>();
             foreach (var item in majors.EnumerateArray())
             {
                 var status = item.TryGetProperty("release_status", out var st) ? st.GetString() : null;
@@ -395,28 +477,28 @@ public sealed partial class PackageCatalogService
                 var support = item.TryGetProperty("release_support_type", out var supProp) && supProp.ValueKind == JsonValueKind.String
                     ? supProp.GetString() ?? "Stable"
                     : "Stable";
-                stableSeries.Add((id, support.Contains("Long Term", StringComparison.OrdinalIgnoreCase), support));
+                var parsed = Version.TryParse(id, out var v) ? v : new Version(0, 0);
+                stableSeries.Add((id, parsed, support.Contains("Long Term", StringComparison.OrdinalIgnoreCase), support));
             }
 
             var selected = stableSeries
-                .OrderByDescending(x => x.IsLts)
-                .ThenByDescending(x => Version.TryParse(x.Id, out var v) ? v : new Version(0, 0))
-                .Take(4)
+                .OrderByDescending(x => x.Parsed)
+                .Take(5)
                 .ToList();
 
             var fetched = await Task.WhenAll(selected.Select(s =>
                 FetchSingleMariaDbSeriesAsync(s.Id, s.IsLts, s.SupportType, targetOs, targetCpu, targetPackageType, sizeLabel, packageTag, ct)));
 
-            var recAssigned = false;
-            foreach (var item in fetched.Where(r => r is not null))
+            var valid = fetched
+                .Select((rel, idx) => (Rel: rel, Meta: selected[idx]))
+                .Where(x => x.Rel is not null)
+                .ToList();
+
+            var recSeries = valid.FirstOrDefault(x => x.Meta.IsLts).Meta.Id ?? valid.FirstOrDefault().Meta.Id;
+            foreach (var x in valid)
             {
-                var rel = item!;
-                if (!recAssigned)
-                {
-                    rel = CloneWithRecommended(rel, true);
-                    recAssigned = true;
-                }
-                results.Add(rel);
+                var rel = x.Rel!;
+                results.Add(x.Meta.Id == recSeries ? CloneWithRecommended(rel, true) : rel);
             }
 
             _log.Info("MariaDB", $"Catálogo MariaDB atualizado: {results.Count} versões.");
@@ -459,6 +541,8 @@ public sealed partial class PackageCatalogService
                         !string.Equals(pkgType, targetPackageType, StringComparison.OrdinalIgnoreCase) ||
                         string.IsNullOrWhiteSpace(fileName) ||
                         string.IsNullOrWhiteSpace(url) ||
+                        !fileName.StartsWith($"mariadb-{relProp.Name}-", StringComparison.OrdinalIgnoreCase) ||
+                        fileName.Contains("plugin", StringComparison.OrdinalIgnoreCase) ||
                         fileName.Contains("debugsymbols", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
@@ -500,10 +584,6 @@ public sealed partial class PackageCatalogService
 
     public async Task<IReadOnlyList<PackageRelease>> FetchMySqlReleasesAsync(CancellationToken ct = default)
     {
-        if (PlatformHelper.IsMacOS || (PlatformHelper.IsLinux && PlatformHelper.IsArm64))
-            return await FetchHomebrewSeriesAsync(ServiceKind.MySql, "MySQL",
-                [("mysql@8.4", "8.4", true), ("mysql", "latest", false), ("mysql@8.0", "8.0", false)], ct);
-
         var results = new List<PackageRelease>();
         try
         {
@@ -512,7 +592,7 @@ public sealed partial class PackageCatalogService
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
 
-            var candidates = new List<(string Cycle, string Latest, bool IsLts)>();
+            var candidates = new List<(string Cycle, string Latest, Version ParsedLatest, bool IsLts, bool IsSupported)>();
             foreach (var item in doc.RootElement.EnumerateArray())
             {
                 var cycle = item.TryGetProperty("cycle", out var cProp) ? cProp.GetString() : null;
@@ -520,59 +600,98 @@ public sealed partial class PackageCatalogService
                 if (string.IsNullOrWhiteSpace(cycle) || string.IsNullOrWhiteSpace(latest))
                     continue;
 
-                if (cycle is "8.4" or "8.0" || cycle.StartsWith("9.", StringComparison.Ordinal))
+                if (Version.TryParse(cycle, out var parsedCycle) && parsedCycle >= new Version(8, 0) &&
+                    Version.TryParse(latest, out var parsedLatest))
                 {
                     var isLts = item.TryGetProperty("lts", out var ltsProp) && ltsProp.ValueKind == JsonValueKind.True;
-                    candidates.Add((cycle!, latest!, isLts || cycle == "8.4"));
+                    var isSupported = IsCycleActive(item);
+                    candidates.Add((cycle!, latest!, parsedLatest, isLts || cycle == "8.4", isSupported));
                 }
             }
 
-            var ordered = candidates
-                .OrderByDescending(c => c.IsLts)
-                .ThenByDescending(c => Version.TryParse(c.Latest, out var v) ? v : new Version(0, 0))
-                .Take(4)
+            var selected = candidates
+                .OrderByDescending(c => c.IsSupported || c.IsLts)
+                .ThenByDescending(c => c.ParsedLatest)
+                .Take(6)
                 .ToList();
 
-            var checks = ordered.Select(async c =>
-            {
-                var fileName = PlatformHelper.IsWindows
-                    ? $"mysql-{c.Latest}-winx64.zip"
-                    : $"mysql-{c.Latest}-linux-glibc2.28-x86_64.tar.xz";
-                var url = $"https://cdn.mysql.com/Downloads/MySQL-{c.Cycle}/{fileName}";
-                var size = await ProbeContentLengthLabelAsync(url, ct);
-                return (c, fileName, url, size);
-            });
+            var checks = selected.Select(c => ResolveMySqlReleaseAsync(c.Cycle, c.Latest, c.ParsedLatest, c.IsLts, ct));
+            var probed = (await Task.WhenAll(checks))
+                .Where(r => r.HasValue)
+                .Select(r => r!.Value)
+                .OrderByDescending(r => r.ParsedLatest)
+                .ToList();
 
-            var probed = await Task.WhenAll(checks);
-            var recAssigned = false;
-            foreach (var (c, fileName, url, size) in probed)
+            var recVersion = probed.Cast<(string Latest, Version ParsedLatest, bool IsLts, PackageRelease Release)?>()
+                .FirstOrDefault(x => x!.Value.IsLts)?.Latest ?? probed.FirstOrDefault().Latest;
+            foreach (var item in probed)
             {
-                if (size is null)
-                    continue;
-
-                results.Add(new PackageRelease
-                {
-                    Kind = ServiceKind.MySql,
-                    InstallMethod = PackageInstallMethod.ArchiveDownload,
-                    Version = c.Latest,
-                    Series = c.Cycle,
-                    DisplayName = $"MySQL {c.Latest}",
-                    Subtitle = $"{(PlatformHelper.IsWindows ? "Windows x64 ZIP" : "Linux x64")} • Oficial cdn.mysql.com",
-                    DownloadUrl = url,
-                    FileName = fileName,
-                    SizeLabel = size,
-                    IsRecommended = !recAssigned
-                });
-                recAssigned = true;
+                var rel = item.Release;
+                results.Add(item.Latest == recVersion ? CloneWithRecommended(rel, true) : rel);
             }
 
-            _log.Info("MySQL", $"Catálogo MySQL atualizado: {results.Count} versões.");
+            _log.Info("MySQL", $"Catálogo MySQL ({PlatformHelper.PlatformDisplayName}) atualizado: {results.Count} versões.");
         }
         catch (Exception ex)
         {
             _log.Error("MySQL", $"Falha ao consultar versões MySQL: {ex.Message}");
         }
         return results;
+    }
+
+    private async Task<(string Latest, Version ParsedLatest, bool IsLts, PackageRelease Release)?> ResolveMySqlReleaseAsync(
+        string cycle, string latest, Version parsedLatest, bool isLts, CancellationToken ct)
+    {
+        var platformLabel = $"{PlatformHelper.PlatformDisplayName} {PlatformHelper.ArchitectureDisplayName}";
+        string[] candidateFiles;
+        string fallbackLabel;
+
+        if (PlatformHelper.IsWindows)
+        {
+            candidateFiles = [$"mysql-{latest}-winx64.zip"];
+            fallbackLabel = "ZIP x64";
+        }
+        else if (PlatformHelper.IsMacOS)
+        {
+            var arch = PlatformHelper.IsArm64 ? "arm64" : "x86_64";
+            candidateFiles =
+            [
+                $"mysql-{latest}-macos15-{arch}.tar.gz",
+                $"mysql-{latest}-macos14-{arch}.tar.gz",
+                $"mysql-{latest}-macos13-{arch}.tar.gz"
+            ];
+            fallbackLabel = "TAR.GZ";
+        }
+        else
+        {
+            var arch = PlatformHelper.IsArm64 ? "aarch64" : "x86_64";
+            candidateFiles = [$"mysql-{latest}-linux-glibc2.28-{arch}.tar.xz"];
+            fallbackLabel = "TAR.XZ";
+        }
+
+        foreach (var fileName in candidateFiles)
+        {
+            var url = $"https://cdn.mysql.com/Downloads/MySQL-{cycle}/{fileName}";
+            var size = await ProbeContentLengthLabelAsync(url, fallbackLabel, ct);
+            if (size is null)
+                continue;
+
+            var tag = isLts ? "LTS" : "Innovation";
+            return (latest, parsedLatest, isLts, new PackageRelease
+            {
+                Kind = ServiceKind.MySql,
+                InstallMethod = PackageInstallMethod.ArchiveDownload,
+                Version = latest,
+                Series = cycle,
+                DisplayName = $"MySQL {latest}",
+                Subtitle = $"{platformLabel} ({tag}) • Oficial cdn.mysql.com",
+                DownloadUrl = url,
+                FileName = fileName,
+                SizeLabel = size
+            });
+        }
+
+        return null;
     }
 
     // ==================== MICROSOFT SQL SERVER ====================
@@ -641,12 +760,17 @@ public sealed partial class PackageCatalogService
             if (!doc.RootElement.TryGetProperty("versions", out var versionsArr))
                 return results;
 
-            var targetOs = PlatformHelper.IsWindows ? "windows" : PlatformHelper.IsMacOS ? "macos" : "ubuntu2404";
             var targetArch = PlatformHelper.IsArm64 ? "aarch64" : "x86_64";
             if (PlatformHelper.IsMacOS && PlatformHelper.IsArm64)
                 targetArch = "arm64";
 
-            var recAssigned = false;
+            string[] targetPreferences = PlatformHelper.IsWindows
+                ? ["windows"]
+                : PlatformHelper.IsMacOS
+                    ? ["macos"]
+                    : PlatformHelper.GetLinuxMongoDbTargetPreferences();
+
+            var matchedVersions = new List<(Version Parsed, PackageRelease Release)>();
             foreach (var verObj in versionsArr.EnumerateArray())
             {
                 var ver = verObj.TryGetProperty("version", out var vProp) ? vProp.GetString() : null;
@@ -657,22 +781,28 @@ public sealed partial class PackageCatalogService
                     continue;
 
                 JsonElement? match = null;
-                foreach (var dl in downloadsArr.EnumerateArray())
+                foreach (var targetPref in targetPreferences)
                 {
-                    var target = dl.TryGetProperty("target", out var tProp) ? tProp.GetString() : null;
-                    var arch = dl.TryGetProperty("arch", out var aProp) ? aProp.GetString() : null;
-                    var edition = dl.TryGetProperty("edition", out var eProp) ? eProp.GetString() : null;
-
-                    var validEdition = string.Equals(edition, "base", StringComparison.OrdinalIgnoreCase) ||
-                                       string.Equals(edition, "targeted", StringComparison.OrdinalIgnoreCase);
-
-                    if (string.Equals(target, targetOs, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(arch, targetArch, StringComparison.OrdinalIgnoreCase) &&
-                        validEdition)
+                    foreach (var dl in downloadsArr.EnumerateArray())
                     {
-                        match = dl;
-                        break;
+                        var target = dl.TryGetProperty("target", out var tProp) ? tProp.GetString() : null;
+                        var arch = dl.TryGetProperty("arch", out var aProp) ? aProp.GetString() : null;
+                        var edition = dl.TryGetProperty("edition", out var eProp) ? eProp.GetString() : null;
+
+                        var validEdition = string.Equals(edition, "base", StringComparison.OrdinalIgnoreCase) ||
+                                           string.Equals(edition, "targeted", StringComparison.OrdinalIgnoreCase);
+
+                        if (string.Equals(target, targetPref, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(arch, targetArch, StringComparison.OrdinalIgnoreCase) &&
+                            validEdition)
+                        {
+                            match = dl;
+                            break;
+                        }
                     }
+
+                    if (match is not null)
+                        break;
                 }
 
                 if (match is null || !match.Value.TryGetProperty("archive", out var archive))
@@ -684,27 +814,32 @@ public sealed partial class PackageCatalogService
                     continue;
 
                 var fileName = Path.GetFileName(new Uri(url).AbsolutePath);
-                var series = Version.TryParse(ver, out var pv) ? $"{pv.Major}.{pv.Minor}" : ver;
+                var parsedVer = Version.TryParse(ver, out var pv) ? pv : new Version(0, 0);
+                var series = $"{parsedVer.Major}.{parsedVer.Minor}";
 
-                results.Add(new PackageRelease
+                matchedVersions.Add((parsedVer, new PackageRelease
                 {
                     Kind = ServiceKind.MongoDb,
                     InstallMethod = PackageInstallMethod.ArchiveDownload,
                     Version = ver,
                     Series = series,
                     DisplayName = $"MongoDB {ver}",
-                    Subtitle = $"{PlatformHelper.PlatformDisplayName} • Oficial mongodb.org",
+                    Subtitle = $"{PlatformHelper.PlatformDisplayName} {PlatformHelper.ArchitectureDisplayName} • Oficial mongodb.org",
                     DownloadUrl = url,
                     FileName = fileName,
                     SizeLabel = PlatformHelper.IsWindows ? "ZIP x64" : "TGZ",
-                    Sha256 = sha256,
-                    IsRecommended = !recAssigned
-                });
-                recAssigned = true;
-
-                if (results.Count >= 4)
-                    break;
+                    Sha256 = sha256
+                }));
             }
+
+            var ordered = matchedVersions
+                .DistinctBy(x => x.Release.Version)
+                .OrderByDescending(x => x.Parsed)
+                .Take(5)
+                .ToList();
+
+            for (var i = 0; i < ordered.Count; i++)
+                results.Add(i == 0 ? CloneWithRecommended(ordered[i].Release, true) : ordered[i].Release);
 
             _log.Info("MongoDB", $"Catálogo MongoDB atualizado: {results.Count} versões.");
         }
@@ -720,9 +855,10 @@ public sealed partial class PackageCatalogService
     public async Task<IReadOnlyList<PackageRelease>> FetchRedisReleasesAsync(CancellationToken ct = default)
     {
         if (!PlatformHelper.IsWindows)
-            return await FetchHomebrewSeriesAsync(ServiceKind.Redis, "Redis", [("redis", "latest", true)], ct);
+            return await FetchUnixRedisReleasesAsync(ct);
 
         var results = new List<PackageRelease>();
+        var seenSeries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
             using var response = await _http.GetAsync(RedisWindowsApiUrl, ct);
@@ -736,6 +872,11 @@ public sealed partial class PackageCatalogService
                 {
                     var tag = rel.TryGetProperty("tag_name", out var tProp) ? tProp.GetString() : null;
                     if (string.IsNullOrWhiteSpace(tag) || !rel.TryGetProperty("assets", out var assets))
+                        continue;
+
+                    var cleanVer = tag.TrimStart('v', 'V');
+                    var series = Version.TryParse(cleanVer, out var pv) ? $"{pv.Major}.{pv.Minor}" : cleanVer;
+                    if (!seenSeries.Add(series))
                         continue;
 
                     string? zipUrl = null;
@@ -761,13 +902,12 @@ public sealed partial class PackageCatalogService
                     if (string.IsNullOrWhiteSpace(zipUrl) || string.IsNullOrWhiteSpace(zipName))
                         continue;
 
-                    var cleanVer = tag.TrimStart('v', 'V');
                     results.Add(new PackageRelease
                     {
                         Kind = ServiceKind.Redis,
                         InstallMethod = PackageInstallMethod.ArchiveDownload,
                         Version = cleanVer,
-                        Series = cleanVer,
+                        Series = series,
                         DisplayName = $"Redis {cleanVer}",
                         Subtitle = "Windows x64 Portátil (redis-windows)",
                         DownloadUrl = zipUrl,
@@ -802,6 +942,76 @@ public sealed partial class PackageCatalogService
         });
 
         _log.Info("Redis", $"Catálogo Redis atualizado: {results.Count} versões.");
+        return results;
+    }
+
+    private async Task<IReadOnlyList<PackageRelease>> FetchUnixRedisReleasesAsync(CancellationToken ct)
+    {
+        var results = new List<PackageRelease>();
+        try
+        {
+            using var response = await _http.GetAsync(RedisEolUrl, ct);
+            response.EnsureSuccessStatusCode();
+            await using var stream = await response.Content.ReadAsStreamAsync(ct);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+
+            var candidates = new List<(string Cycle, string Latest, Version Parsed)>();
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var cycle = item.TryGetProperty("cycle", out var cProp) ? cProp.GetString() : null;
+                var latest = item.TryGetProperty("latest", out var lProp) ? lProp.GetString() : null;
+                if (string.IsNullOrWhiteSpace(cycle) || string.IsNullOrWhiteSpace(latest))
+                    continue;
+
+                if (Version.TryParse(latest, out var parsed) && parsed.Major >= 7)
+                    candidates.Add((cycle!, latest!, parsed));
+            }
+
+            var top = candidates
+                .OrderByDescending(c => c.Parsed)
+                .Take(5)
+                .ToList();
+
+            var checks = top.Select(async c =>
+            {
+                var fileName = $"redis-{c.Latest}.tar.gz";
+                var url = $"https://download.redis.io/releases/{fileName}";
+                var size = await ProbeContentLengthLabelAsync(url, "TAR.GZ", ct);
+                return (c, fileName, url, size);
+            });
+
+            var probed = await Task.WhenAll(checks);
+            var valid = probed
+                .Where(x => x.size is not null)
+                .OrderByDescending(x => x.c.Parsed)
+                .ToList();
+
+            var platformLabel = $"{PlatformHelper.PlatformDisplayName} {PlatformHelper.ArchitectureDisplayName}";
+            for (var i = 0; i < valid.Count; i++)
+            {
+                var (c, fileName, url, size) = valid[i];
+                results.Add(new PackageRelease
+                {
+                    Kind = ServiceKind.Redis,
+                    InstallMethod = PackageInstallMethod.SourceBuild,
+                    FormulaName = "redis",
+                    Version = c.Latest,
+                    Series = c.Cycle,
+                    DisplayName = $"Redis {c.Latest}",
+                    Subtitle = $"{platformLabel} (Compilação Oficial) • download.redis.io",
+                    DownloadUrl = url,
+                    FileName = fileName,
+                    SizeLabel = size!,
+                    IsRecommended = i == 0
+                });
+            }
+
+            _log.Info("Redis", $"Catálogo Redis ({platformLabel}) atualizado: {results.Count} versões.");
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Redis", $"Falha ao consultar versões Redis: {ex.Message}");
+        }
         return results;
     }
 
@@ -925,17 +1135,47 @@ public sealed partial class PackageCatalogService
         }
     }
 
-    private async Task<string?> ProbeContentLengthLabelAsync(string url, CancellationToken ct)
+    private static bool IsCycleActive(JsonElement item)
+    {
+        if (!item.TryGetProperty("eol", out var eolProp))
+            return true;
+
+        if (eolProp.ValueKind == JsonValueKind.False)
+            return true;
+
+        if (eolProp.ValueKind == JsonValueKind.String &&
+            DateOnly.TryParse(eolProp.GetString(), out var eolDate))
+        {
+            return eolDate >= DateOnly.FromDateTime(DateTime.UtcNow);
+        }
+
+        return false;
+    }
+
+    private async Task<string?> ProbeContentLengthLabelAsync(string url, string fallbackLabel, CancellationToken ct)
     {
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Head, url);
             using var resp = await _http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-            if (!resp.IsSuccessStatusCode)
-                return null;
+            if (resp.IsSuccessStatusCode)
+            {
+                var len = resp.Content.Headers.ContentLength;
+                return len is > 0 ? $"{len.Value / (1024.0 * 1024.0):F0} MB" : fallbackLabel;
+            }
 
-            var len = resp.Content.Headers.ContentLength;
-            return len is > 0 ? $"{len.Value / (1024.0 * 1024.0):F0} MB" : "ZIP x64";
+            if (resp.StatusCode is System.Net.HttpStatusCode.MethodNotAllowed or System.Net.HttpStatusCode.Forbidden)
+            {
+                using var getReq = new HttpRequestMessage(HttpMethod.Get, url);
+                using var getResp = await _http.SendAsync(getReq, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (getResp.IsSuccessStatusCode)
+                {
+                    var len = getResp.Content.Headers.ContentLength;
+                    return len is > 0 ? $"{len.Value / (1024.0 * 1024.0):F0} MB" : fallbackLabel;
+                }
+            }
+
+            return null;
         }
         catch
         {
@@ -970,6 +1210,7 @@ public sealed partial class PackageCatalogService
             var json = File.ReadAllText(cachePath);
             var data = JsonSerializer.Deserialize(json, AppJsonContext.Default.CatalogCacheData);
             if (data is null ||
+                data.SchemaVersion != CurrentCacheSchemaVersion ||
                 !string.Equals(data.PlatformKey, PlatformHelper.PlatformKey, StringComparison.Ordinal) ||
                 DateTimeOffset.UtcNow - data.UpdatedAtUtc > CacheTtl)
             {
@@ -1012,6 +1253,7 @@ public sealed partial class PackageCatalogService
         {
             var data = new CatalogCacheData
             {
+                SchemaVersion = CurrentCacheSchemaVersion,
                 UpdatedAtUtc = DateTimeOffset.UtcNow,
                 PlatformKey = PlatformHelper.PlatformKey
             };

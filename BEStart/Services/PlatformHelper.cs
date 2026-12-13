@@ -301,6 +301,124 @@ public static class PlatformHelper
         return FindInPath(javaExeName);
     }
 
+    public static string? FindCCompiler()
+    {
+        foreach (var cc in new[] { "cc", "gcc", "clang" })
+        {
+            var found = FindInPath(cc);
+            if (found is not null)
+                return found;
+        }
+        return null;
+    }
+
+    public static void PrependPath(ProcessStartInfo psi, string binDir)
+    {
+        if (string.IsNullOrWhiteSpace(binDir) || !Directory.Exists(binDir))
+            return;
+
+        var sep = IsWindows ? ";" : ":";
+        var existing = psi.Environment.TryGetValue("PATH", out var envVal)
+            ? envVal
+            : Environment.GetEnvironmentVariable("PATH");
+
+        psi.Environment["PATH"] = string.IsNullOrWhiteSpace(existing)
+            ? binDir
+            : $"{binDir}{sep}{existing}";
+    }
+
+    public static void PrependLibraryPath(ProcessStartInfo psi, string libDir)
+    {
+        if (!IsUnix || string.IsNullOrWhiteSpace(libDir) || !Directory.Exists(libDir))
+            return;
+
+        var dirs = new List<string> { libDir };
+        var privateLibDir = Path.Combine(libDir, "private");
+        if (Directory.Exists(privateLibDir))
+            dirs.Add(privateLibDir);
+
+        var varName = IsMacOS ? "DYLD_LIBRARY_PATH" : "LD_LIBRARY_PATH";
+        var existing = psi.Environment.TryGetValue(varName, out var envVal)
+            ? envVal
+            : Environment.GetEnvironmentVariable(varName);
+
+        var joined = string.Join(':', dirs);
+        psi.Environment[varName] = string.IsNullOrWhiteSpace(existing)
+            ? joined
+            : $"{joined}:{existing}";
+    }
+
+    public static void EnsureLinuxLibCryptCompat(string libDir)
+    {
+        if (!IsLinux || string.IsNullOrWhiteSpace(libDir) || !Directory.Exists(libDir))
+            return;
+
+        var localLink = Path.Combine(libDir, "libcrypt.so.1");
+        if (File.Exists(localLink))
+            return;
+
+        string[] sysLibDirs =
+        [
+            "/lib64",
+            "/usr/lib64",
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib",
+            "/usr/lib"
+        ];
+
+        if (sysLibDirs.Any(d => File.Exists(Path.Combine(d, "libcrypt.so.1"))))
+            return;
+
+        var libCrypt2 = sysLibDirs
+            .Select(d => Path.Combine(d, "libcrypt.so.2"))
+            .FirstOrDefault(File.Exists);
+
+        if (libCrypt2 is null)
+            return;
+
+        try
+        {
+            File.CreateSymbolicLink(localLink, libCrypt2);
+        }
+        catch { }
+    }
+
+    public static string[] GetLinuxMongoDbTargetPreferences()
+    {
+        if (!IsLinux)
+            return [];
+
+        var tokens = new List<string>();
+        try
+        {
+            const string osReleasePath = "/etc/os-release";
+            if (File.Exists(osReleasePath))
+            {
+                foreach (var line in File.ReadLines(osReleasePath))
+                {
+                    if (line.StartsWith("ID=", StringComparison.OrdinalIgnoreCase) ||
+                        line.StartsWith("ID_LIKE=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var val = line[(line.IndexOf('=') + 1)..].Trim().Trim('"', '\'').ToLowerInvariant();
+                        tokens.AddRange(val.Split(' ', StringSplitOptions.RemoveEmptyEntries));
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (tokens.Any(t => t is "fedora" or "rhel" or "centos" or "rocky" or "almalinux" or "nobara" or "bazzite"))
+            return ["rhel10", "rhel9", "rhel8", "ubuntu2404", "ubuntu2204", "debian13", "debian12"];
+
+        if (tokens.Contains("debian") && !tokens.Contains("ubuntu"))
+            return ["debian13", "debian12", "ubuntu2404", "ubuntu2204", "rhel9"];
+
+        return ["ubuntu2404", "ubuntu2204", "debian13", "debian12", "rhel10", "rhel9"];
+    }
+
     public static string? FindInPath(string command)
     {
         var pathEnv = Environment.GetEnvironmentVariable("PATH");
